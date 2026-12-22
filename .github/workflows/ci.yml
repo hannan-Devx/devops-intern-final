@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+      - name: Hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 < app/Dockerfile
+
+  build:
+    needs: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build image
+        run: docker build --build-arg BUILD_SHA=${{ github.sha }} -t app:ci app/
+      - name: Save image
+        run: docker save app:ci -o image.tar
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+      - name: Start container
+        run: |
+          docker load -i image.tar
+          docker run -d --name app -p 8080:8080 app:ci
+      - name: Wait for readiness
+        run: |
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' app)
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          docker logs app
+          exit 1
+      - name: Health check
+        run: |
+          ./scripts/healthcheck.sh http://localhost:8080
+          ./scripts/healthcheck.sh http://localhost:8080/healthz
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Push the tested image
+        run: |
+          docker load -i image.tar
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for tag in "$GITHUB_SHA" latest; do
+            docker tag app:ci "$image:$tag"
+            docker push "$image:$tag"
+          done
